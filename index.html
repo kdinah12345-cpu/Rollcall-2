@@ -1,0 +1,179 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>School Roll Call</title>
+<meta name="claude:search" content="A school attendance register for class teachers, matron and warden. Take morning and evening roll call for S1 to S6 in the boys’ and girls’ wings, and produce weekly, monthly and termly reports as a table or CSV.">
+<link rel="manifest" href="manifest.webmanifest"><link rel="apple-touch-icon" href="icon-180.png"><meta name="theme-color" content="#14546b">
+<style>
+:root{color-scheme:light;--bg:#f3f6f5;--card:#fff;--ink:#132a3a;--mute:#56707f;--line:#ccd9d8;--brand:#14546b;--on:#fff;--P:#1d7a4a;--A:#b3362c;--S:#8a5a00;--L:#5b4aa0;box-sizing:border-box;padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0)}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;--bg:#0f1b22;--card:#182a33;--ink:#e6eff1;--mute:#9db3bd;--line:#2f4650;--brand:#7cc3d6;--on:#0f1b22;--P:#63cf94;--A:#ff8f83;--S:#f0bd57;--L:#b9a9ff}}
+:root[data-theme=dark]{color-scheme:dark;--bg:#0f1b22;--card:#182a33;--ink:#e6eff1;--mute:#9db3bd;--line:#2f4650;--brand:#7cc3d6;--on:#0f1b22;--P:#63cf94;--A:#ff8f83;--S:#f0bd57;--L:#b9a9ff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 'Atkinson Hyperlegible',system-ui,sans-serif}
+main{max-width:760px;margin:auto;padding:16px}h1{font-size:1.5rem;margin:0 0 4px}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0;align-items:center}
+button,select,input,textarea{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:6px;padding:9px 12px}
+textarea{width:100%}button.on{background:var(--brand);color:var(--on);border-color:var(--brand)}
+.l{display:flex;flex-wrap:wrap;justify-content:space-between;gap:6px;align-items:center;padding:10px 0;border-bottom:1px solid var(--line)}
+.m{display:flex;gap:4px}.m button{min-width:42px}.m .on{background:var(--c);border-color:var(--c)}
+.wrap{overflow-x:auto}table{border-collapse:collapse;width:100%;background:var(--card)}td,th{border:1px solid var(--line);padding:6px 8px;text-align:left}
+.ph{width:36px;height:48px;object-fit:cover;border-radius:4px;background:var(--line);flex:none}.who{display:flex;gap:10px;align-items:center}small{display:block;color:var(--mute)}
+#msg{color:var(--mute);min-height:1.4em}
+</style></head><body><main>
+<h1>School roll call</h1><div id="who"></div><nav class="row" id="nav"></nav><div id="msg" role="status">Loading…</div><div id="view"></div>
+</main><script src="local.js"></script><script>
+const $=s=>document.querySelector(s),esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+const W={boys:'Boys’ wing',girls:'Girls’ wing'},ST={P:'Present',A:'Absent',S:'Sick',L:'On leave'},ROLES={teacher:'Class teacher',matron:'Matron',warden:'Warden',admin:'Administrator'};
+const iso=d=>new Date(d-d.getTimezoneOffset()*6e4).toISOString().slice(0,10),today=()=>iso(new Date());
+const addDays=(s,n)=>{const d=new Date(s+'T12:00');d.setDate(d.getDate()+n);return iso(d)};
+let db,user,dl,assets,edit=null,me,owner,role,learners=[],staff={},seq=0,tab='Roll call';
+let f={date:today(),s:'am',w:'boys',c:'1'},marks={},dirty=false,rep={p:'Weekly',date:today(),from:today(),to:today(),w:'',c:''},rows=[];
+const say=t=>$('#msg').textContent=t;
+const opts=(o,v)=>Object.entries(o).map(([k,t])=>`<option value="${k}" ${k==v?'selected':''}>${t}</option>`).join('');
+const classes=Object.fromEntries([1,2,3,4,5,6].map(n=>[n,'S'+n]));
+const room=()=>learners.filter(l=>l.active&&l.w==f.w&&l.c==f.c).sort((a,b)=>a.name.localeCompare(b.name));
+const HOUSES=['Lagos','Kintu','Cairo','Harare'],streams=c=>c>4?['Arts','Sciences']:['North','South'];
+const list2=a=>Object.fromEntries([['','Choose'],...a.map(x=>[x,x])]);
+const ageOf=l=>{if(!l.dob)return l.age||'';const t=today();return t.slice(0,4)-l.dob.slice(0,4)-(t.slice(5)<l.dob.slice(5)?1:0)};
+const FAITHS=['Catholic','Born again','Anglican','Muslim'],family=[['guardian','Parent/guardian name'],['address','Home address'],['phone','Phone contact'],['phone2','Other contact (phone or email)']];
+const info=l=>[ageOf(l)&&ageOf(l)+' yrs',l.w=='boys'?'Male':'Female',l.house,l.stream].filter(Boolean).join(', ');
+const card=l=>`<span class="who">${l.photo?`<img class="ph" src="${esc(l.photo)}" alt="">`:'<span class="ph"></span>'}<span>${esc(l.name)}<small>${esc(info(l))}</small></span></span>`;
+const rollId=()=>`${f.date}_${f.s}_${f.w}_${f.c}`;
+
+async function start(){
+  db=await window.claude?.use('db');user=await window.claude?.use('user');dl=await window.claude?.use('downloads');assets=await window.claude?.use('assets');
+  if(!db||!user)return say('Sign in and open the published page to use the register.');
+  me=await user.id();owner=await user.isOwner();
+  const fail=()=>say('Could not load the register. Check your connection and your access.');
+  db.collection('staff').onSnapshot(s=>{staff={};s.docs.forEach(d=>staff[d.id]=d.data());gate()},fail);
+  db.collection('learners').onSnapshot(s=>{learners=s.docs.map(d=>({id:d.id,...d.data()}));if(role&&!dirty)render()},fail);
+}
+function gate(){
+  const s=staff[me],next=owner?'admin':s?.role;
+  if(next&&next==role){if(tab=='Staff')render();return}
+  role=next;say('');
+  if(!role){$('#nav').innerHTML='';$('#who').textContent='';
+    $('#view').innerHTML=`<p>You are not registered yet. Send a request and the administrator will approve you.</p><div class="row"><select id="rr">${opts({teacher:'Class teacher',matron:'Matron',warden:'Warden'})}</select><button id="req">Request access</button></div>`;
+    $('#req').onclick=async()=>{try{await db.doc('requests/'+me).set({role:$('#rr').value});say('Request sent.')}catch{say('Request failed. Ask the administrator to give you edit access to this page.')}};return}
+  if(role=='matron')f.w='girls';
+  if(role=='teacher'&&s.c)f.c=s.c;
+  render();
+}
+function render(){
+  $('#who').textContent='Signed in as '+ROLES[role];
+  const tabs=['Roll call','Reports','Learners',...(owner?['Staff']:[])];
+  $('#nav').innerHTML=tabs.map(t=>`<button class="${t==tab?'on':''}">${t}</button>`).join('');
+  [...$('#nav').children].forEach(b=>b.onclick=()=>{tab=b.textContent;dirty=false;edit=null;say('');render()});
+  ({'Roll call':roll,Reports:reports,Learners:people,Staff:staffTab})[tab]();
+}
+const pickers=()=>`<select id="w" aria-label="Wing">${opts(W,f.w)}</select><select id="c" aria-label="Class room">${opts(classes,f.c)}</select>`;
+
+async function roll(){
+  $('#view').innerHTML=`<div class="row"><input type="date" id="date" value="${f.date}" max="${today()}" aria-label="Date"><select id="s" aria-label="Session">${opts({am:'Morning',pm:'Evening'},f.s)}</select>${pickers()}</div><div id="list">Loading…</div>`;
+  ['date','s','w','c'].forEach(k=>$('#'+k).onchange=e=>{if(e.target.value)f[k]=e.target.value;dirty=false;say('');roll()});
+  const n=++seq;
+  try{const snap=await db.doc('roll/'+rollId()).get();if(n!=seq||tab!='Roll call')return;
+    marks=snap.exists?{...snap.data().marks}:{};
+    if(snap.exists){const by=snap.data().by,p=await user.profiles([by]);if(n!=seq)return;say('Already taken by '+(p[by]?.name||'a staff member')+'. Saving will update it.')}
+    list();
+  }catch{say('Could not load this roll call. Change the date or try again.')}
+}
+function list(){
+  const L=room();if(!$('#list'))return;
+  if(!L.length){$('#list').textContent='No learners in this room yet. Add them under Learners.';return}
+  const done=L.filter(l=>marks[l.id]).length;
+  $('#list').innerHTML=`<div class="row"><button id="all">Mark the rest present</button><span>${done} of ${L.length} marked</span></div>`+
+  L.map(l=>`<div class="l">${card(l)}<span class="m">${Object.keys(ST).map(k=>`<button style="--c:var(--${k})" data-id="${esc(l.id)}" data-k="${k}" class="${marks[l.id]==k?'on':''}" aria-pressed="${marks[l.id]==k}" title="${ST[k]}" aria-label="${ST[k]}">${k}</button>`).join('')}</span></div>`).join('')+
+  `<p>P present, A absent, S sick, L on leave</p><button id="save" class="on">Save roll call</button>`;
+  $('#list').querySelectorAll('[data-k]').forEach(b=>b.onclick=()=>{marks[b.dataset.id]=b.dataset.k;dirty=true;list()});
+  $('#all').onclick=()=>{L.forEach(l=>marks[l.id]||='P');dirty=true;list()};
+  $('#save').onclick=async()=>{
+    if(L.some(l=>!marks[l.id]))return say('Mark every learner before saving.');
+    try{await db.doc('roll/'+rollId()).set({date:f.date,s:f.s,w:f.w,c:f.c,marks:{...marks},by:me});dirty=false;say('Roll call saved.')}
+    catch{say('Not saved. Check your connection and that you have edit access.')}};
+}
+function range(){
+  const d=rep.date;
+  if(rep.p=='Weekly'){const a=addDays(d,-((new Date(d+'T12:00').getDay()+6)%7));return[a,addDays(a,6)]}
+  if(rep.p=='Monthly'){const[y,m]=d.split('-');return[`${y}-${m}-01`,iso(new Date(y,m,0,12))]}
+  return[rep.from,rep.to];
+}
+function reports(){
+  const term=rep.p=='Termly';
+  $('#view').innerHTML=`<div class="row"><select id="p" aria-label="Period">${opts({Weekly:'Weekly',Monthly:'Monthly',Termly:'Termly'},rep.p)}</select>${term?`<label>From <input type="date" id="from" value="${rep.from}"></label><label>To <input type="date" id="to" value="${rep.to}"></label>`:`<input type="date" id="date" value="${rep.date}" aria-label="Any date in the period">`}<select id="w" aria-label="Wing">${opts({'':'Both wings',...W},rep.w)}</select><select id="c" aria-label="Class">${opts({'':'All classes',...classes},rep.c)}</select><button class="on" id="go">Make report</button></div><div id="out"></div>`;
+  ['p','from','to','date','w','c'].forEach(k=>{const e=$('#'+k);if(e)e.onchange=()=>{if(e.value||k=='w'||k=='c')rep[k]=e.value;if(k=='p')reports();else $('#out').innerHTML=''}});
+  $('#go').onclick=report;
+}
+async function report(){
+  const[a,b]=range();if(a>b||(new Date(b)-new Date(a))/864e5>150)return say('Choose a start date before the end date, at most 150 days apart.');
+  say('Building report…');$('#out').innerHTML='';const tally={};let calls=0;
+  try{for(let x=a;x<=b;x=addDays(x,4)){const y=addDays(x,3)<b?addDays(x,3):b;
+    const q=await db.collection('roll').where('date','>=',x).where('date','<=',y).get();
+    q.docs.forEach(d=>{const r=d.data();if((rep.w&&r.w!=rep.w)||(rep.c&&r.c!=rep.c))return;calls++;
+      for(const[id,k]of Object.entries(r.marks)){const t=tally[id]||={P:0,A:0,S:0,L:0};if(k in t)t[k]++}})}
+  }catch{return say('Report failed. Please try again.')}
+  if(tab!='Reports')return;
+  rows=learners.filter(l=>tally[l.id]).sort((p,q)=>p.c-q.c||p.w.localeCompare(q.w)||p.name.localeCompare(q.name)).map(l=>{const t=tally[l.id];return[l.name,ageOf(l),l.w=='boys'?'Male':'Female','S'+l.c,l.stream||'',l.house||'',W[l.w],t.P,t.A,t.S,t.L,Math.round(100*t.P/(t.P+t.A+t.S+t.L))+'%']});
+  say(`${a} to ${b}: ${calls} room roll calls.`);
+  if(!rows.length){$('#out').textContent='No roll calls recorded in this period.';return}
+  const head=['Name','Age','Sex','Class','Stream','House','Wing','Present','Absent','Sick','Leave','Attendance'];
+  $('#out').innerHTML=(dl?'<div class="row"><button id="csv">Download CSV</button></div>':'')+`<div class="wrap"><table><tr>${head.map(h=>`<th>${h}</th>`).join('')}</tr>${rows.map(r=>`<tr>${r.map(v=>`<td>${esc(v)}</td>`).join('')}</tr>`).join('')}</table></div>`;
+  if(dl)$('#csv').onclick=async()=>{const cell=v=>'"'+String(v).replace(/^[=+\-@]/,"'$&").replace(/"/g,'""')+'"';
+    try{await dl.save({filename:`attendance_${a}_to_${b}.csv`,data:'\ufeff'+[head,...rows].map(r=>r.map(cell).join(',')).join('\r\n')})}catch{say('Download cancelled or unavailable.')}};
+}
+async function photoBlob(file){
+  const img=await createImageBitmap(file),cv=document.createElement('canvas');cv.width=300;cv.height=400;
+  const k=Math.max(300/img.width,400/img.height),w=img.width*k,h=img.height*k;
+  cv.getContext('2d').drawImage(img,(300-w)/2,(400-h)/2,w,h);
+  return new Promise((ok,no)=>cv.toBlob(x=>x?ok(x):no(),'image/jpeg',.85));
+}
+function people(){
+  dirty=false;const e=learners.find(l=>l.id==edit)||{};
+  $('#view').innerHTML=`<div class="row">${pickers()}</div><form id="form"><h2>${e.id?'Edit learner':'Add a learner'}</h2><div class="row">
+  <input id="nm" placeholder="Full name" aria-label="Full name" required value="${esc(e.name)}">
+  <label>Date of birth <input id="dob" type="date" max="${today()}" value="${esc(e.dob)}"></label>
+  <input id="age" type="number" min="10" max="30" placeholder="Age" aria-label="Age (if date of birth is unknown)" value="${esc(ageOf(e))}" ${e.dob?'readonly':''}>
+  <label>Religion <select id="religion">${opts({...list2(FAITHS),'':'Not recorded'},e.religion||'')}</select></label>
+  <label>Sex <select id="sex" required>${opts({'':'Choose',boys:'Male',girls:'Female'},e.w||f.w)}</select></label>
+  <label>Class <select id="cl">${opts(classes,e.c||f.c)}</select></label>
+  <label>House <select id="house" required>${opts(list2(HOUSES),e.house||'')}</select></label>
+  <label>Stream <select id="stream" required>${opts(list2(streams(e.c||f.c)),e.stream||'')}</select></label></div>
+  <h2>Parent or guardian</h2><div class="row">${family.map(([k,t])=>`<input id="${k}" placeholder="${t}" aria-label="${t}" ${k=='phone'?'type="tel"':''} value="${esc(e[k])}">`).join('')}</div>
+  ${assets?`<label>Passport photo (optional) <input type="file" id="photo" accept="image/*"></label>`:'<p>Photo upload needs edit access to this page.</p>'}
+  <div class="row"><button class="on" id="ok">${e.id?'Save changes':'Add learner'}</button>${e.id?'<button type="button" id="cancel">Cancel</button>':''}</div></form>
+  <details><summary>Add many names at once</summary><textarea id="names" rows="4" aria-label="Names, one per line" placeholder="One name per line, for the wing and class chosen above. Fill in other details with Edit."></textarea><button id="add">Add names</button></details>`+
+  room().map(l=>`<div class="l">${card(l)}<details><summary>Guardian and other details</summary>${[['Date of birth',l.dob],['Religion',l.religion],...family.map(([k,t])=>[t,l[k]])].map(([t,v])=>`<div>${t}: ${esc(v||'Not recorded')}</div>`).join('')}</details><span class="row"><button data-edit="${esc(l.id)}">Edit</button><button data-id="${esc(l.id)}">Remove</button></span></div>`).join('');
+  ['w','c'].forEach(k=>$('#'+k).onchange=ev=>{f[k]=ev.target.value;edit=null;people()});
+  $('#dob').onchange=ev=>{const v=ev.target.value,a=$('#age');a.readOnly=!!v;if(v)a.value=ageOf({dob:v})};
+  $('#form').oninput=$('#names').oninput=()=>dirty=true;
+  $('#cl').onchange=ev=>$('#stream').innerHTML=opts(list2(streams(ev.target.value)),'');
+  if(e.id)$('#cancel').onclick=()=>{edit=null;people()};
+  $('#form').onsubmit=async ev=>{ev.preventDefault();const btn=$('#ok');
+    const d={name:$('#nm').value.trim(),dob:$('#dob').value,age:+$('#age').value||null,religion:$('#religion').value,...Object.fromEntries(family.map(([k])=>[k,$('#'+k).value.trim()])),w:$('#sex').value,c:$('#cl').value,house:$('#house').value,stream:$('#stream').value,active:true,photo:e.photo||null};
+    if(!d.name)return say('Enter the learner’s name.');
+    if(!d.dob&&!d.age)return say('Enter a date of birth or an age.');
+    btn.disabled=true;say('Saving…');let note='';
+    const file=assets&&$('#photo').files[0];
+    if(file)try{d.photo=(await assets.upload(await photoBlob(file))).id}catch{note=' The photo did not upload. Use Edit to try a JPEG or PNG.'}
+    try{await db.doc('learners/'+(e.id||crypto.randomUUID())).set(d)}catch{btn.disabled=false;return say('Not saved. Check your connection and access.')}
+    if(e.photo&&e.photo!=d.photo)assets?.delete(e.photo).catch(()=>{});
+    say(d.name+' saved.'+note);edit=null;f.w=d.w;f.c=d.c;if(tab=='Learners')people()};
+  $('#add').onclick=async()=>{const names=$('#names').value.split('\n').map(x=>x.trim()).filter(Boolean),w=f.w,c=f.c;$('#add').disabled=true;let n=0;
+    try{for(const name of names){await db.collection('learners').doc(crypto.randomUUID()).set({name,w,c,active:true});n++}say(n+' added.')}catch{say(`Only ${n} of ${names.length} were added.`)}
+    if(tab=='Learners')people()};
+  $('#view').querySelectorAll('[data-edit]').forEach(b=>b.onclick=()=>{edit=b.dataset.edit;people();$('#form').scrollIntoView()});
+  $('#view').querySelectorAll('[data-id]').forEach(b=>b.onclick=async()=>{
+    if(b.textContent=='Remove'){b.textContent='Tap again to remove';return}
+    try{await db.doc('learners/'+b.dataset.id).update({active:false});dirty=false}catch{say('Could not remove.')}});
+}
+async function staffTab(){
+  const n=++seq;
+  try{const q=await db.collection('requests').get();if(n!=seq||tab!='Staff')return;
+    const req=Object.fromEntries(q.docs.map(d=>[d.id,d.data()]));
+    const ids=[...new Set([...Object.keys(req),...Object.keys(staff)])],p=await user.profiles(ids);if(n!=seq||tab!='Staff')return;
+    $('#view').innerHTML=ids.length?ids.map(id=>{const s=staff[id]||req[id];return`<div class="l" data-id="${esc(id)}"><span>${esc(p[id]?.name||'Someone')} (${staff[id]?'registered':'waiting'})</span><span class="row"><select class="r" aria-label="Role">${opts({teacher:'Class teacher',matron:'Matron',warden:'Warden'},s.role)}</select><select class="k" aria-label="Teacher’s class">${opts(classes,s.c||1)}</select><button class="ok">Save</button>${staff[id]?'<button class="no">Remove</button>':''}</span></div>`}).join(''):'No requests yet. Share this page with your staff and ask them to request access.';
+    $('#view').querySelectorAll('[data-id]').forEach(el=>{const ref=db.doc('staff/'+el.dataset.id);
+      el.querySelector('.ok').onclick=()=>ref.set({role:el.querySelector('.r').value,c:el.querySelector('.k').value}).then(()=>say('Saved.'),()=>say('Not saved.'));
+      const no=el.querySelector('.no');if(no)no.onclick=async()=>{try{await db.doc('requests/'+el.dataset.id).delete();await ref.delete()}catch{say('Not removed.')}}});
+  }catch{say('Could not load staff.')}
+}
+start().catch(()=>say('Something went wrong while opening the register. Please reload.'));
+</script></body></html>
